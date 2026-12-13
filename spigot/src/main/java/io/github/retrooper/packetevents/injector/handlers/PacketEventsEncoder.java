@@ -31,6 +31,8 @@ import io.github.retrooper.packetevents.injector.SpigotChannelInjector.PreViaSta
 import io.github.retrooper.packetevents.injector.connection.PacketHandlerRelocation;
 import io.github.retrooper.packetevents.util.SpigotReflectionUtil;
 import io.github.retrooper.packetevents.util.folia.FoliaScheduler;
+import io.github.retrooper.packetevents.util.viaversion.ViaLoginCompression;
+import io.github.retrooper.packetevents.util.viaversion.ViaVersionUtil;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -70,6 +72,7 @@ public class PacketEventsEncoder extends ChannelOutboundHandlerAdapter {
 
     public boolean relocateOnCompression;
     public boolean compressionHandled = PacketHandlerRelocation.COMPRESSION_ENABLED_EVENT != null;
+    private boolean viaCompressingLogin;
     private ChannelPromise promise;
 
     private final Queue<QueuedMessage> queuedMessages = new ArrayDeque<>();
@@ -85,6 +88,7 @@ public class PacketEventsEncoder extends ChannelOutboundHandlerAdapter {
         this.player = source.player;
         this.relocateOnCompression = source.relocateOnCompression;
         this.compressionHandled = source.compressionHandled;
+        this.viaCompressingLogin = source.viaCompressingLogin;
         this.hold = source.hold;
     }
 
@@ -163,6 +167,10 @@ public class PacketEventsEncoder extends ChannelOutboundHandlerAdapter {
             boolean handled = false;
             try {
                 boolean needsRecompression = this.maybeRelocateForCompression(ctx, (ByteBuf) msg);
+                ViaLoginCompression loginCompression = this.viaLoginCompression(ctx, (ByteBuf) msg);
+                if (loginCompression != null) {
+                    loginCompression.decompress((ByteBuf) msg);
+                }
                 ConnectionState connectionState = this.preVia == PreViaState.PRE_VIA ? this.user.getClientEncoderState() : this.user.getEncoderState();
                 this.handleClientBoundPacket(ctx.channel(), this.user, this.player, (ByteBuf) msg,
                         this.preVia != PreViaState.PRE_VIA, connectionState, this.preVia == PreViaState.PRE_VIA, this.promise);
@@ -191,6 +199,9 @@ public class PacketEventsEncoder extends ChannelOutboundHandlerAdapter {
 
                 if (needsRecompression) {
                     PacketHandlerRelocation.compressBuffer(ctx, (ByteBuf) msg);
+                }
+                if (loginCompression != null) {
+                    loginCompression.compress((ByteBuf) msg);
                 }
 
                 ctx.write(msg, promise);
@@ -259,6 +270,24 @@ public class PacketEventsEncoder extends ChannelOutboundHandlerAdapter {
         }
 
         super.exceptionCaught(ctx, cause);
+    }
+
+    private @Nullable ViaLoginCompression viaLoginCompression(ChannelHandlerContext ctx, ByteBuf buffer) {
+        if (this.preVia != PreViaState.PRE_VIA || this.user.getClientEncoderState() != ConnectionState.LOGIN
+                || !ViaVersionUtil.isAvailable()) {
+            return null;
+        }
+        ViaLoginCompression compression = ViaLoginCompression.get(ctx.channel(), true);
+        // ViaBackwards frames the packets after the compression packet, but that one isn't framed,
+        // and the threshold is known before it is sent
+        boolean wasCompressing = this.viaCompressingLogin;
+        this.viaCompressingLogin = compression != null && (wasCompressing || isLoginCompressionPacket(buffer));
+        return wasCompressing ? compression : null;
+    }
+
+    private static boolean isLoginCompressionPacket(ByteBuf buffer) {
+        // The login compression packet has id 3 in every version
+        return buffer.isReadable() && buffer.getByte(buffer.readerIndex()) == 0x03;
     }
 
     private boolean maybeRelocateForCompression(ChannelHandlerContext ctx, ByteBuf buffer) throws InvocationTargetException {

@@ -30,9 +30,12 @@ import io.github.retrooper.packetevents.injector.SpigotChannelInjector.PreViaSta
 import io.github.retrooper.packetevents.injector.connection.PacketHandlerRelocation;
 import io.github.retrooper.packetevents.util.SpigotReflectionUtil;
 import io.github.retrooper.packetevents.util.folia.FoliaScheduler;
+import io.github.retrooper.packetevents.util.viaversion.ViaLoginCompression;
+import io.github.retrooper.packetevents.util.viaversion.ViaVersionUtil;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.MessageToMessageDecoder;
+import io.netty.util.ReferenceCountUtil;
 import net.kyori.adventure.text.Component;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
@@ -89,9 +92,37 @@ public class PacketEventsDecoder extends MessageToMessageDecoder<ByteBuf> {
 
     @Override
     public void decode(ChannelHandlerContext ctx, ByteBuf buffer, List<Object> out) throws Exception {
-        if (buffer.isReadable()) {
-            read(ctx, buffer, out);
+        if (!buffer.isReadable()) {
+            return;
         }
+        ViaLoginCompression loginCompression = this.viaLoginCompression(ctx);
+        if (loginCompression == null) {
+            read(ctx, buffer, out);
+            return;
+        }
+
+        // ViaBackwards reads this packet framed only after us, read a decompressed copy and pass it on framed again
+        ByteBuf copy = ctx.alloc().buffer(buffer.readableBytes()).writeBytes(buffer);
+        try {
+            loginCompression.decompress(copy);
+            List<Object> read = new java.util.ArrayList<>(1);
+            read(ctx, copy, read);
+            if (!read.isEmpty()) {
+                ReferenceCountUtil.release(read.get(0));
+                loginCompression.compress(copy);
+                out.add(copy.retain());
+            }
+        } finally {
+            copy.release();
+        }
+    }
+
+    private ViaLoginCompression viaLoginCompression(ChannelHandlerContext ctx) {
+        if (this.preVia != PreViaState.PRE_VIA || this.user.getClientDecoderState() != ConnectionState.LOGIN
+                || !ViaVersionUtil.isAvailable()) {
+            return null;
+        }
+        return ViaLoginCompression.get(ctx.channel(), false);
     }
 
     @Override
